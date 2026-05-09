@@ -22,7 +22,7 @@ NEW_CLASSNAMES = {
 
 class EuroSAT(DatasetBase):
 
-    dataset_dir = 'eurosat'
+    dataset_dir = 'eurosat/2750'
 
     def __init__(self, root):
         self.dataset_dir = os.path.join(root, self.dataset_dir)

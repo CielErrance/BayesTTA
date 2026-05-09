@@ -1,0 +1,11 @@
+Domain,Accuracy
+rmnist_0,75.13
+rmnist_10,82.57
+rmnist_20,84.1
+rmnist_30,83.78999999999999
+rmnist_40,82.5
+rmnist_50,80.45
+rmnist_60,75.82
+rmnist_70,71.43
+rmnist_80,69.19
+average,0.7833111111111111

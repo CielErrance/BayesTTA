@@ -5,6 +5,6 @@ for dataset in "${datasets[@]}"; do
   CUDA_VISIBLE_DEVICES=0 python dis_cttta_runner_cd.py \
     --datasets "$dataset" \
     --backbone "ViT-B/16" \
-    --output "output/vitb16/cd/" \
+    --output "output/vitb16/cd/DQDA_enforced/" \
     --config "configs/vitb16/${dataset}.xml"
 done

@@ -46,7 +46,7 @@ def get_arguments():
 
     # Optional arguments
     parser.add_argument('--wandb', action='store_true', help='Enable wandb logging.')
-    parser.add_argument('--data-root', default='/home/csh/dataset/MM_Dataset/', help='Path to datasets.')
+    parser.add_argument('--data-root', default='/home/liangyiwen/dataset', help='Path to datasets.')
     parser.add_argument('--output', default='./output/', help='Output directory.')
 
     args = parser.parse_args()

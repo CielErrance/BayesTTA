@@ -45,7 +45,7 @@ def get_arguments():
 
     # Optional arguments
     parser.add_argument('--wandb', action='store_true', help='Enable wandb logging.')
-    parser.add_argument('--data-root', default='/home/csh/dataset/MM_Dataset/', help='Path to datasets.')
+    parser.add_argument('--data-root', default='/home/liangyiwen/dataset', help='Path to datasets.')
     parser.add_argument('--output', default='./output/', help='Output directory.')
 
     args = parser.parse_args()
@@ -74,8 +74,9 @@ def initialize_state(clip_weights, args):
     K, D = clip_weights.shape[1], clip_weights.shape[0]
     return {
         'mu': clip_weights.T.clone().cuda(),
-        'sigma_sums': torch.zeros(K, D, D).cuda(),
-        'sigma_sum': torch.zeros(D, D).cuda(),
+        # 【修改点 1】: DQDA 只需要存储每个类的方差向量，形状从 (K, D, D) 变为 (K, D)
+        'sigma_sums': torch.zeros(K, D).cuda(),
+        'sigma_sum': torch.zeros(D, D).cuda(), # LDA 共享协方差保留原样
         'sigma_counts': torch.zeros(K).cuda(),
         'sigma_count': torch.tensor(0.0).cuda(),
         'ct': torch.ones(K).cuda(),
@@ -219,10 +220,10 @@ def _covariance_homogeneity_test(x, P_zs, K, alpha=0.05):
         return False
 
 def test_time_adaptation_em(images, clip_model, clip_weights, state_dict):
-    """Stable version supporting GDA/QDA"""
+    """Stable version supporting GDA(LDA) and DQDA"""
     device = images.device
 
-    # Unpack state parameters (handle dimensions automatically based on mode)
+    # Unpack state parameters
     mu_prev = state_dict['mu']  # [K,D]
     D = state_dict['D']
     K = state_dict['K']
@@ -238,18 +239,18 @@ def test_time_adaptation_em(images, clip_model, clip_weights, state_dict):
 
             # Perform test and set mode
             reject_h0 = _covariance_homogeneity_test(x, P_zs, K)
-            cfg['use_lda'] = not reject_h0  # Use QDA if H0 is rejected, otherwise use GDA
-            print("Use Shared Covariance (GDA) cfg['use_lda']", cfg['use_lda'])
-            state_dict['_initialized'] = True  # Mark as initialized
+            # cfg['use_lda'] = not reject_h0
+            cfg['use_lda'] = False  # 强制使用 DQDA 模式
+            print("Use Shared Covariance (LDA) cfg['use_lda']:", cfg['use_lda'])
+            state_dict['_initialized'] = True
 
     # Handle covariance-related parameters based on mode
     if cfg['use_lda']:
-        # GDA mode parameters
         sigma_sum_prev = state_dict['sigma_sum']  # [D,D]
-        sigma_count_prev = state_dict['sigma_count']  # scalar
+        sigma_count_prev = state_dict['sigma_count']  
     else:
-        # QDA mode parameters
-        sigma_sums_prev = state_dict['sigma_sums']  # [K,D,D]
+        # DQDA mode parameters
+        sigma_sums_prev = state_dict['sigma_sums']  # [K,D]
         sigma_counts_prev = state_dict['sigma_counts']  # [K]
 
     with torch.no_grad():
@@ -271,47 +272,56 @@ def test_time_adaptation_em(images, clip_model, clip_weights, state_dict):
         diff = x.unsqueeze(1) - mu_prev.unsqueeze(0)  # [B,K,D]
 
         if cfg['use_lda']:
-            # GDA mode: global covariance computation
+            # LDA mode: global covariance computation (Full Matrix)
             weighted_diff = torch.einsum('bk,bkd,bke->de', P_zs, diff, diff)  # [D,D]
             sigma_sum_new = sigma_sum_prev + weighted_diff
             sigma_count_new = sigma_count_prev + x.size(0)
 
-            # Regularization and broadcasting
             sigma_regs = (sigma_sum_new / sigma_count_new) * (1 - cfg['epsilon']) + \
                          cfg['epsilon'] * torch.eye(D, device=device) * (cfg['sigma']**2)  # [D,D]
         else:
-            # QDA mode: class-specific covariance
-            weighted_diff = torch.einsum('bk,bkd,bke->kde', P_zs, diff, diff)  # [K,D,D]
-            sigma_sums_new = sigma_sums_prev + weighted_diff
+            # 【修改点 2】: DQDA mode: 只计算各个维度的方差 (Element-wise square)
+            # diff ** 2 替代了外积，大大降低计算复杂度
+            weighted_diff_diag = torch.sum(P_zs.unsqueeze(-1) * (diff ** 2), dim=0)  # [K,D]
+            sigma_sums_new = sigma_sums_prev + weighted_diff_diag
             sigma_counts_new = sigma_counts_prev + sum_pk
 
-            # Regularization
-            sigma_regs = []
-            for k in range(K):
-                sigma_k = sigma_sums_new[k] / (sigma_counts_new[k] + 1e-8)
-                reg = (1 - cfg['epsilon']) * sigma_k + cfg['epsilon'] * torch.eye(D, device=device) * (cfg['sigma']**2)
-                sigma_regs.append(reg)
-            sigma_regs = torch.stack(sigma_regs)  # [K,D,D]
+            # 向量化求各类方差及正则化
+            sigma_k = sigma_sums_new / (sigma_counts_new.unsqueeze(-1) + 1e-8) # [K,D]
+            sigma_regs = (1 - cfg['epsilon']) * sigma_k + cfg['epsilon'] * (cfg['sigma']**2) # [K,D]
 
-        # ================== Discriminant Function (Unified Handling) ==================
-        sigma_invs = torch.linalg.pinv(sigma_regs)
-        if sigma_regs.dim() == 2:
-            sigma_invs = sigma_invs.unsqueeze(0).repeat(K, 1, 1)
-            sigma_regs = sigma_regs.unsqueeze(0).repeat(K, 1, 1)
+        # ================== Discriminant Function ==================
         diff_mu = x.unsqueeze(1) - mu_new.unsqueeze(0)  # [B,K,D]
-        quad_term = -0.5 * torch.einsum('bkd,kde,bke->bk', diff_mu, sigma_invs, diff_mu)
 
-        # Determinant computation (optimized for stability)
-        log_dets = []
-        for s in sigma_regs:
-            try:
-                L = torch.linalg.cholesky(s)
-                log_det = 2 * torch.sum(torch.log(torch.diag(L)))
-            except:
-                log_det = torch.linalg.slogdet(s)
-            log_dets.append(-0.5 * log_det)
-        log_dets = torch.stack(log_dets)  # [K]
+        if cfg['use_lda']:
+            # 原有的 LDA 矩阵求逆与计算逻辑
+            sigma_invs = torch.linalg.pinv(sigma_regs)
+            sigma_invs = sigma_invs.unsqueeze(0).repeat(K, 1, 1)
+            sigma_regs_rep = sigma_regs.unsqueeze(0).repeat(K, 1, 1)
+            quad_term = -0.5 * torch.einsum('bkd,kde,bke->bk', diff_mu, sigma_invs, diff_mu)
 
+            log_dets = []
+            for s in sigma_regs_rep:
+                try:
+                    L = torch.linalg.cholesky(s)
+                    log_det = 2 * torch.sum(torch.log(torch.diag(L)))
+                except:
+                    log_det = torch.linalg.slogdet(s)[1]
+                log_dets.append(-0.5 * log_det)
+            log_dets = torch.stack(log_dets)  # [K]
+            
+        else:
+            # 【修改点 3】: DQDA 的极速计算逻辑
+            # 1. 矩阵求逆变成简单的逐元素取倒数
+            sigma_invs = 1.0 / sigma_regs  # [K, D]
+            
+            # 2. 二次型计算变成向量乘法和求和
+            quad_term = -0.5 * torch.sum((diff_mu ** 2) * sigma_invs.unsqueeze(0), dim=-1)  # [B, K]
+            
+            # 3. 行列式计算变成简单的 log 加和
+            log_dets = -0.5 * torch.sum(torch.log(sigma_regs), dim=-1)  # [K]
+
+        # 融合先验与后验
         log_prior = torch.log(torch.tensor(1.0 / K, device=device))
         logits_gmm = quad_term + log_dets + log_prior
         logits_adapted = logits_zs + cfg['alpha'] * logits_gmm

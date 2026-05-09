@@ -14,7 +14,7 @@ template = ["itap of a {}.",
 
 class StanfordCars(DatasetBase):
 
-    dataset_dir = 'StanfordCars'
+    dataset_dir = 'stanford_cars'
 
     def __init__(self, root):
         self.dataset_dir = os.path.join(root, self.dataset_dir)
