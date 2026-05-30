@@ -1,18 +1,11 @@
 import random
 import argparse
-import wandb
 from tqdm import tqdm
-from datetime import datetime
-from scipy.stats import f
 import torch
 import torch.nn.functional as F
-from torch.linalg import slogdet
-import operator
 import clip
 from utils import *
 import csv
-from scipy.stats import chi2
-from sklearn.decomposition import PCA
 import xml.etree.ElementTree as ET
 import torchvision.transforms as transforms
 from PIL import Image
@@ -50,7 +43,9 @@ def get_arguments():
     parser.add_argument('--epsilon', type=float, default=1e-4, help='Covariance regularization strength.')
     parser.add_argument('--sigma', type=float, default=0.1, help='Prior covariance scale.')
     parser.add_argument('--batch-size', type=int, default=64, help='Test batch size.')
-    parser.add_argument('--augmix-views', type=int, default=2, help='Number of AugMix views (total views = 1 + augmix-views).')
+    parser.add_argument('--augmix-views', type=int, default=0, help='Number of AugMix views (total views = 1 + augmix-views).')
+    parser.add_argument('--update-norm', dest='update_norm', action='store_true', help='Enable LN/BN parameter updates.')
+    parser.add_argument('--no-update-norm', dest='update_norm', action='store_false', help='Disable LN/BN parameter updates.')
 
     # Optional arguments
     parser.add_argument('--wandb', action='store_true', help='Enable wandb logging.')
@@ -83,20 +78,15 @@ def initialize_state(clip_weights, args):
     K, D = clip_weights.shape[1], clip_weights.shape[0]
     return {
         'mu': clip_weights.T.clone().cuda(),
-        # 【修改点 1】: DQDA 只需要存储每个类的方差向量，形状从 (K, D, D) 变为 (K, D)
-        'sigma_sums': torch.zeros(K, D).cuda(),
-        'sigma_sum': torch.zeros(D, D).cuda(), # LDA 共享协方差保留原样
-        'sigma_counts': torch.zeros(K).cuda(),
+        'sigma_sum': torch.zeros(D, D).cuda(),
         'sigma_count': torch.tensor(0.0).cuda(),
         'ct': torch.ones(K).cuda(),
-        '_initialized': False,
         'D': D,
         'K': K,
         'cfg': {
             'epsilon': args.epsilon,
             'sigma': args.sigma,
             'alpha': args.alpha,
-            'use_lda': True,  # Default to using GDA under H0
         },
     }
 
@@ -176,204 +166,124 @@ def get_ln_bn_params(clip_model, backbone):
         ln_bn_params = [param for name, param in clip_model.named_parameters() if 'ln' in name.lower()]
     return ln_bn_params
 
-def _covariance_homogeneity_test(x, P_zs, K, alpha=0.05):
-    """Perform covariance homogeneity test based on the first batch of samples and class probabilities."""
-    # ================== Data preprocessing ==================
-    device = x.device
-    B, D_orig = x.shape
-    
-    # PCA to 10 dimensions (on CPU)
-    pca = PCA(n_components=10)
-    x_lowdim_np = pca.fit_transform(x.cpu().numpy())  # [B, 10]
-    x_lowdim = torch.tensor(x_lowdim_np, dtype=torch.float32, device='cpu')  # Keep as CPU tensor
-    D = 10
-    
-    # ================== Covariance matrix computation ==================
-    eps = 1e-8
-    reg = 1e-6 * torch.eye(D, device='cpu')  # Regularization term (CPU tensor)
-    
-    covs, counts = [], []
-    for k in range(K):
-        pk = P_zs[:, k].cpu()  # [B]
-        mu_k = torch.sum(pk[:, None] * x_lowdim, dim=0) / (torch.sum(pk) + eps)  # [D]
-        diff = x_lowdim - mu_k  # [B, D]
-        weighted_diff = torch.einsum('b,bd,be->de', pk, diff, diff)  # [D, D]
-        cov_k = (weighted_diff + reg) / (torch.sum(pk) + eps)
-        covs.append(cov_k)
-        counts.append(torch.sum(pk))
+def log_map_sphere(mu, x, eps=1e-6):
+    """Log map on the unit sphere at mu for each x.
 
-    # ================== Box's M test ==================
-    total_dof = sum([counts[k] - 1 for k in range(K)])
+    mu: [K, D], x: [B, D] -> v: [B, K, D]
+    """
+    mu = mu.float()
+    x = x.float()
+    mu = mu / (mu.norm(dim=-1, keepdim=True) + eps)
+    x = x / (x.norm(dim=-1, keepdim=True) + eps)
+    cos_theta = torch.matmul(x, mu.T).clamp(-1.0 + eps, 1.0 - eps)  # [B, K]
+    theta = torch.acos(cos_theta)
+    sin_theta = torch.sqrt(torch.clamp(1.0 - cos_theta ** 2, min=0.0))
 
-    if total_dof <= (K - 1):
-        print("Insufficient degrees of freedom for Box's M test.")
-        return False
+    scale = torch.where(sin_theta > eps, theta / sin_theta, torch.ones_like(theta))
+    diff = x.unsqueeze(1) - cos_theta.unsqueeze(-1) * mu.unsqueeze(0)
+    return scale.unsqueeze(-1) * diff
 
-    S_pooled = sum([(counts[k] - 1) / (total_dof + eps) * covs[k] for k in range(K)])
-
-    M = 0.0
-    valid_classes = 0
-    for k in range(K):
-        nk = counts[k]
-        Sk = covs[k]
-
-        # Use slogdet instead of logdet for better stability
-        sign_Sp, logdet_Sp = torch.linalg.slogdet(S_pooled)
-        sign_Sk, logdet_Sk = torch.linalg.slogdet(Sk)
-
-        if sign_Sp <= 0 or sign_Sk <= 0:
-            print("Non-positive definite covariance matrix encountered.")
-            return False
-
-        M += (nk - 1) * (logdet_Sp - logdet_Sk)
-        valid_classes += 1
-
-    if valid_classes < 2:
-        return False
-
-    # ================== F-distribution parameter calculation ==================
-    try:
-        a_prime = 1 - (2*D**2 + 3*D - 1)/(6*(D+1)*(valid_classes-1)) * (
-            sum(1/(counts[k]-1 + eps) for k in range(K) if counts[k] >= D+1) - 1/total_dof
-        )
-        denominator = total_dof - valid_classes
-        if denominator <= 0:
-            print("Denominator for a_dprime is non-positive.")
-            return False
-        a_dprime = (D*(D+1)*(valid_classes-1)*(valid_classes+1)) / (6 * denominator)
-
-        d1 = D * (D + 1) * (valid_classes - 1) // 2
-        d2 = (d1 + 2) / (a_dprime + 1e-8)
-        M_corrected = M * a_prime
-        F_stat = M_corrected / (d1 * (1 - a_prime + M_corrected / (d2 + eps)))
-        F_critical = f.ppf(1 - alpha, d1, d2)
-        reject_h0 = F_stat > F_critical
-
-        print(f"F_stat: {F_stat:.4f}, F_critical ({d1}, {d2:.2f}): {F_critical:.4f}")
-        print(f"Reject H0: {reject_h0}")
-        return reject_h0
-
-    except Exception as e:
-        print(f"[Error] Exception during F-stat calculation: {e}")
-        return False
-
-def test_time_adaptation_em(images, clip_model, clip_weights, state_dict):
-    """Stable version supporting GDA(LDA) and DQDA"""
+def test_time_adaptation_em(images, clip_model, clip_weights, state_dict, args):
+    """Strict projected normal LDA with radial latent variable"""
     device = images.device
 
     # Unpack state parameters
-    mu_prev = state_dict['mu']  # [K,D]
+    mu_prev = state_dict['mu'].float()  # [K,D]
     D = state_dict['D']
     K = state_dict['K']
     cfg = state_dict['cfg']
 
-    # Trigger covariance homogeneity test on first run
-    if not state_dict.get('_initialized', False):
-        with torch.no_grad():
-            x = clip_model.encode_image(images).float().squeeze(1)
-            x = x / x.norm(dim=-1, keepdim=True)
-            logits_zs = 100.0 * x @ clip_weights.float()
-            P_zs = F.softmax(logits_zs, dim=1)
-
-            # Perform test and set mode
-            reject_h0 = _covariance_homogeneity_test(x, P_zs, K)
-            # cfg['use_lda'] = not reject_h0
-            cfg['use_lda'] = False  # 强制使用 DQDA 模式
-            print("Use Shared Covariance (LDA) cfg['use_lda']:", cfg['use_lda'])
-            state_dict['_initialized'] = True
-
-    # Handle covariance-related parameters based on mode
-    if cfg['use_lda']:
-        sigma_sum_prev = state_dict['sigma_sum']  # [D,D]
-        sigma_count_prev = state_dict['sigma_count']  
-    else:
-        # DQDA mode parameters
-        sigma_sums_prev = state_dict['sigma_sums']  # [K,D]
-        sigma_counts_prev = state_dict['sigma_counts']  # [K]
+    sigma_sum_prev = state_dict['sigma_sum'].float()  # [D,D]
+    sigma_count_prev = state_dict['sigma_count']
 
     with torch.no_grad():
         # ================== Feature Extraction & E-Step ==================
         x = clip_model.encode_image(images).float().squeeze(1)
-        x = x / x.norm(dim=-1, keepdim=True)
+        x = x / (x.norm(dim=-1, keepdim=True) + 1e-8)
         logits_zs = 100.0 * x @ clip_weights.float()
         P_zs = F.softmax(logits_zs, dim=1)
 
+        # ================== Projected Normal E-Step (radial moments) ==================
+        if sigma_count_prev > 0:
+            sigma_prev = sigma_sum_prev / (sigma_count_prev + 1e-8)
+            sigma_prev = (1 - cfg['epsilon']) * sigma_prev + \
+                         cfg['epsilon'] * torch.eye(D, device=device) * (cfg['sigma'] ** 2)
+        else:
+            sigma_prev = torch.eye(D, device=device) * (cfg['sigma'] ** 2)
+
+        sigma_inv = torch.linalg.pinv(sigma_prev)
+        x_sigma = x @ sigma_inv  # [B,D]
+        a = torch.sum(x_sigma * x, dim=1)  # [B]
+        b = x_sigma @ mu_prev.T  # [B,K]
+        c = torch.sum((mu_prev @ sigma_inv) * mu_prev, dim=1)  # [K]
+
+        a_clamped = torch.clamp(a, min=1e-6)
+        disc = b ** 2 + 4.0 * a_clamped.unsqueeze(1) * (D - 1.0)
+        r_mode = (b + torch.sqrt(disc)) / (2.0 * a_clamped.unsqueeze(1))
+        r_mode = torch.clamp(r_mode, min=1e-6)
+        scale = (1.0 / torch.sqrt(a_clamped)).unsqueeze(1)
+
+        t_grid = torch.linspace(-6.0, 6.0, 64, device=device)
+        r_grid = r_mode.unsqueeze(-1) + scale.unsqueeze(-1) * t_grid
+        r_grid = torch.clamp(r_grid, min=1e-6)
+
+        delta_t = t_grid[1] - t_grid[0]
+        log_delta_r = torch.log(scale + 1e-12) + torch.log(delta_t)
+
+        log_w = (D - 1.0) * torch.log(r_grid) \
+            - 0.5 * (
+                a.unsqueeze(1).unsqueeze(-1) * (r_grid ** 2)
+                - 2.0 * b.unsqueeze(-1) * r_grid
+                + c.unsqueeze(0).unsqueeze(-1)
+            )
+        log_w = log_w + log_delta_r.unsqueeze(-1)
+
+        log_z = torch.logsumexp(log_w, dim=2)  # [B,K]
+        log_r = torch.log(r_grid)
+        log_r2 = 2.0 * log_r
+
+        log_e_r = torch.logsumexp(log_w + log_r, dim=2) - log_z
+        log_e_r2 = torch.logsumexp(log_w + log_r2, dim=2) - log_z
+        e_r = torch.exp(log_e_r)
+        e_r2 = torch.exp(log_e_r2)
+
         # ================== M-Step Parameter Update ==================
         sum_pk = P_zs.sum(0)  # [K]
-        sum_pk_x = torch.einsum('bk,bd->kd', P_zs, x)  # [K,D]
+        w1 = P_zs * e_r
+        w2 = P_zs * e_r2
+        sum_pk_x = torch.einsum('bk,bd->kd', w1, x)  # [K,D]
 
-        # Mean update (shared)
         ct_new = state_dict['ct'] + sum_pk
         mu_new = (state_dict['ct'][:, None] * mu_prev + sum_pk_x) / (ct_new[:, None] + 1e-8)
 
-        # ================== Covariance Update (Branch by Mode) ==================
-        diff = x.unsqueeze(1) - mu_prev.unsqueeze(0)  # [B,K,D]
+        sum_pk_xx = torch.einsum('bk,bd,be->kde', w2, x, x)  # [K,D,D]
 
-        if cfg['use_lda']:
-            # LDA mode: global covariance computation (Full Matrix)
-            weighted_diff = torch.einsum('bk,bkd,bke->de', P_zs, diff, diff)  # [D,D]
-            sigma_sum_new = sigma_sum_prev + weighted_diff
-            sigma_count_new = sigma_count_prev + x.size(0)
+        mu_outer = mu_new.unsqueeze(2) * mu_new.unsqueeze(1)
+        term2 = mu_new.unsqueeze(2) * sum_pk_x.unsqueeze(1)
+        term3 = sum_pk_x.unsqueeze(2) * mu_new.unsqueeze(1)
+        term4 = sum_pk.view(K, 1, 1) * mu_outer
+        cov_sum_batch = sum_pk_xx - term2 - term3 + term4
 
-            sigma_regs = (sigma_sum_new / sigma_count_new) * (1 - cfg['epsilon']) + \
-                         cfg['epsilon'] * torch.eye(D, device=device) * (cfg['sigma']**2)  # [D,D]
-        else:
-            # 【修改点 2】: DQDA mode: 只计算各个维度的方差 (Element-wise square)
-            # diff ** 2 替代了外积，大大降低计算复杂度
-            weighted_diff_diag = torch.sum(P_zs.unsqueeze(-1) * (diff ** 2), dim=0)  # [K,D]
-            sigma_sums_new = sigma_sums_prev + weighted_diff_diag
-            sigma_counts_new = sigma_counts_prev + sum_pk
-
-            # 向量化求各类方差及正则化
-            sigma_k = sigma_sums_new / (sigma_counts_new.unsqueeze(-1) + 1e-8) # [K,D]
-            sigma_regs = (1 - cfg['epsilon']) * sigma_k + cfg['epsilon'] * (cfg['sigma']**2) # [K,D]
+        sigma_sum_new = sigma_sum_prev + cov_sum_batch.sum(dim=0)
+        sigma_count_new = sigma_count_prev + sum_pk.sum()
 
         # ================== Discriminant Function ==================
-        diff_mu = x.unsqueeze(1) - mu_new.unsqueeze(0)  # [B,K,D]
-
-        if cfg['use_lda']:
-            # 原有的 LDA 矩阵求逆与计算逻辑
-            sigma_invs = torch.linalg.pinv(sigma_regs)
-            sigma_invs = sigma_invs.unsqueeze(0).repeat(K, 1, 1)
-            sigma_regs_rep = sigma_regs.unsqueeze(0).repeat(K, 1, 1)
-            quad_term = -0.5 * torch.einsum('bkd,kde,bke->bk', diff_mu, sigma_invs, diff_mu)
-
-            log_dets = []
-            for s in sigma_regs_rep:
-                try:
-                    L = torch.linalg.cholesky(s)
-                    log_det = 2 * torch.sum(torch.log(torch.diag(L)))
-                except:
-                    log_det = torch.linalg.slogdet(s)[1]
-                log_dets.append(-0.5 * log_det)
-            log_dets = torch.stack(log_dets)  # [K]
-            
-        else:
-            # 【修改点 3】: DQDA 的极速计算逻辑
-            # 1. 矩阵求逆变成简单的逐元素取倒数
-            sigma_invs = 1.0 / sigma_regs  # [K, D]
-            
-            # 2. 二次型计算变成向量乘法和求和
-            quad_term = -0.5 * torch.sum((diff_mu ** 2) * sigma_invs.unsqueeze(0), dim=-1)  # [B, K]
-            
-            # 3. 行列式计算变成简单的 log 加和
-            log_dets = -0.5 * torch.sum(torch.log(sigma_regs), dim=-1)  # [K]
-
-        # 融合先验与后验
         log_prior = torch.log(torch.tensor(1.0 / K, device=device))
-        logits_gmm = quad_term + log_dets + log_prior
-        logits_adapted = logits_zs + cfg['alpha'] * logits_gmm
+        logits_gmm = log_z + log_prior
+        logits_zs_norm = (logits_zs - logits_zs.mean(dim=1, keepdim=True)) / (
+            logits_zs.std(dim=1, keepdim=True) + 1e-6
+        )
+        logits_gmm_norm = (logits_gmm - logits_gmm.mean(dim=1, keepdim=True)) / (
+            logits_gmm.std(dim=1, keepdim=True) + 1e-6
+        )
+        logits_adapted = logits_zs_norm + cfg['alpha'] * logits_gmm_norm
 
         # ================== State Update (By Mode) ==================
         state_dict['mu'] = mu_new
         state_dict['ct'] = ct_new
 
-        if cfg['use_lda']:
-            state_dict['sigma_sum'] = sigma_sum_new
-            state_dict['sigma_count'] = sigma_count_new
-        else:
-            state_dict['sigma_sums'] = sigma_sums_new
-            state_dict['sigma_counts'] = sigma_counts_new
+        state_dict['sigma_sum'] = sigma_sum_new
+        state_dict['sigma_count'] = sigma_count_new
 
     return logits_adapted, state_dict
 
@@ -382,19 +292,20 @@ def adaptation_step(images, clip_model, clip_weights, state_dict, ema_params, op
     """Single adaptation step with EMA update"""
     # Generate pseudo labels
     with torch.no_grad():
-        logits_adapted, updated_state = test_time_adaptation_em(images, clip_model, clip_weights, state_dict)
+        logits_adapted, updated_state = test_time_adaptation_em(images, clip_model, clip_weights, state_dict, args)
 
-    # Gradient update
-    optimizer.zero_grad()
-    x = clip_model.encode_image(images).float()
-    x = x / x.norm(dim=-1, keepdim=True)
-    logits_zs = 100.0 * x @ clip_weights.float()
-    loss = compute_loss(logits_zs, logits_adapted)
-    loss.backward()
-    optimizer.step()
+    if args.update_norm:
+        # Gradient update
+        optimizer.zero_grad()
+        x = clip_model.encode_image(images).float()
+        x = x / x.norm(dim=-1, keepdim=True)
+        logits_zs = 100.0 * x @ clip_weights.float()
+        loss = compute_loss(logits_zs, logits_adapted)
+        loss.backward()
+        optimizer.step()
 
-    # EMA update
-    apply_ema(clip_model, ema_params, args.model_ema_beta)
+        # EMA update
+        apply_ema(clip_model, ema_params, args.model_ema_beta)
 
     return logits_adapted, updated_state, ema_params
 
@@ -405,6 +316,8 @@ def main():
     torch.manual_seed(1)
 
     args = get_arguments()
+    if args.update_norm is None:
+        args.update_norm = True
     print_hyperparameters(args)  # Print hyperparameters
     
     save_file = f"{args.output}cd_{args.datasets}_alpha{args.alpha}_lr{args.learning_rate}_ema{args.model_ema_beta}.csv"
@@ -474,6 +387,13 @@ def main():
 
 
 if __name__ == "__main__":
+    import sys
+    sys.argv = [
+        "projected_gauss.py",
+        "--datasets", "eurosat",
+        "--backbone", "ViT-B/16",
+        "--no-update-norm"
+    ]
     main()
 
 
